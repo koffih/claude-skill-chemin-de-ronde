@@ -166,7 +166,7 @@ FIX = {
     "Y04": "Remove --inspect from the start command; debug only through an SSH tunnel to 127.0.0.1:9229.",
     "Y05": "chmod 600 each file; rotate the credentials it holds if other accounts could read it.",
     "Y07": "Read the job's log (journalctl -u <unit>), fix it, run it once by hand and check a restore.",
-    "Y08": "Check the timer (systemctl list-timers) and why it stopped running.",
+    "Y08": "Check the timer (systemctl list-timers) and why it stopped running; a job not due yet: run it once by hand to prove it works.",
     "Y09": "Treat as a compromise until proven otherwise: compare with a clean package (apt-get download, dpkg -c), reinstall from a rescue system, rotate secrets.",
     "Y10": "Find which file loads the module (grep -r <name> /etc/pam.d) and where it came from; remove it if nobody installed it.",
     "Y12": "Remove the unconfined security option, the host namespace or the device unless the tool truly needs it.",

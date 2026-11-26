@@ -136,34 +136,101 @@ def cred_stores(F):
         F.add("Y06", "info", "info", "credential stores present (expected mode 600; rotate what they hold if the machine is ever shared)", " ".join(seen[:15]))
 
 
+def timer_period(timer):
+    """Seconds between two runs of a timer, from its OnCalendar; None if unknown.
+    A monthly restore test must not be called late after two days."""
+    rc, o, _ = run(["systemctl", "show", timer, "-p", "TimersCalendar"], timeout=10)
+    m = re.search(r"OnCalendar=([^;]+?)\s*;", o)
+    if rc != 0 or not m or not have("systemd-analyze"):
+        return None
+    rc, o, _ = run(["systemd-analyze", "calendar", "--iterations=3", m.group(1).strip()], timeout=10)
+    epochs = []
+    for line in o.splitlines():
+        mm = re.search(r"(?:Next elapse|Iteration #\d+):\s*(.+?)\s*$", line)
+        if mm:
+            rc2, e, _ = run(["date", "-d", mm.group(1), "+%s"], timeout=5)
+            if rc2 == 0 and e.strip().isdigit():
+                epochs.append(int(e))
+    gaps = [b - a for a, b in zip(epochs, epochs[1:]) if b > a]
+    return max(gaps) if gaps else None
+
+
+def last_run_from_journal(unit):
+    """(epoch, ok) of the last finished run found in the journal across every boot.
+    systemd forgets ExecMainExitTimestamp at each reboot: a job that ran last
+    month and not since the reboot is not a job that never ran."""
+    rc, o, _ = run(["journalctl", "-u", unit, "_PID=1", "-o", "short-unix", "--no-pager", "-q", "-n", "400"], timeout=30)
+    if rc != 0:
+        return None
+    last = None
+    for line in o.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            epoch = int(float(parts[0]))
+        except ValueError:
+            continue
+        msg = parts[1]
+        if re.search(r"Deactivated successfully|Finished ", msg):
+            last = (epoch, True)
+        elif re.search(r"Failed with result|Failed to start", msg):
+            last = (epoch, False)
+    return last
+
+
 def backups(F):
     rc, out, _ = run(["systemctl", "list-timers", "--all", "--no-legend", "--plain"], timeout=20)
     units = []
     for line in out.splitlines():
         m = re.search(r"(\S+\.timer)\s+(\S+\.service)\s*$", line)
         if m and re.search(r"backup|sauvegarde|restic|borg|dump|kopia|rclone|duplicity", m.group(2), re.I):
-            units.append(m.group(2))
-    bad, stale = [], []
-    for u in units:
+            units.append((m.group(1), m.group(2)))
+    bad, stale, notdue = [], [], []
+    for timer, u in units:
         rc, o, _ = run(["systemctl", "show", u, "-p", "Result,ExecMainStatus,ExecMainExitTimestamp,ActiveEnterTimestamp"], timeout=10)
         kv = dict(l.split("=", 1) for l in o.splitlines() if "=" in l)
-        if kv.get("Result") not in ("success", None) or kv.get("ExecMainStatus") not in ("0", "", None):
-            bad.append(f"{u} result={kv.get('Result')} status={kv.get('ExecMainStatus')}")
+        epoch, ok = None, None
         ts = kv.get("ExecMainExitTimestamp", "")
-        if not ts:
-            bad.append(f"{u} never ran")
         if ts:
-            rc2, epoch, _ = run(["date", "-d", ts, "+%s"], timeout=5)
-            if rc2 == 0 and epoch.strip().isdigit() and time.time() - int(epoch) > 2 * DAY:
-                stale.append(f"{u} last run {ts}")
+            rc2, e, _ = run(["date", "-d", ts, "+%s"], timeout=5)
+            if rc2 == 0 and e.strip().isdigit():
+                epoch = int(e)
+                ok = kv.get("Result") in ("success", None) and kv.get("ExecMainStatus") in ("0", "", None)
+        else:
+            j = last_run_from_journal(u)
+            if j:
+                epoch, ok = j
+        period = timer_period(timer)
+        if epoch is None:
+            # A timer installed after its last slot has simply not been due yet
+            # (a monthly job set up mid-month). Its unit file date tells when.
+            rc3, frag, _ = run(["systemctl", "show", timer, "-p", "FragmentPath", "--value"], timeout=10)
+            try:
+                installed = os.stat(frag.strip()).st_mtime if frag.strip() else None
+            except OSError:
+                installed = None
+            if period and installed and time.time() - installed < period + 2 * DAY:
+                notdue.append(f"{u} (timer installed {time.strftime('%Y-%m-%d', time.localtime(installed))}, every {round(period / DAY, 1)} d)")
+            else:
+                bad.append(f"{u} never ran (nothing since boot, nothing in the journal)")
+            continue
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch))
+        if not ok:
+            bad.append(f"{u} last run {when} failed (result={kv.get('Result')} status={kv.get('ExecMainStatus')})")
+        limit = max(2 * DAY, int(1.5 * period)) if period else 2 * DAY
+        if time.time() - epoch > limit:
+            stale.append(f"{u} last run {when} (expected every {round((period or 2 * DAY) / DAY, 1)} d)")
     if bad:
         F.add("Y07", "fail", "high", "backup jobs whose last run failed", "; ".join(bad[:6]))
     if stale:
-        F.add("Y08", "warn", "medium", "backup jobs that have not run for more than 48 hours", "; ".join(stale[:6]))
+        F.add("Y08", "warn", "medium", "backup jobs late against their own schedule (at least 48 hours, or one and a half periods for weekly or monthly jobs)", "; ".join(stale[:6]))
+    if notdue:
+        F.add("Y08", "info", "info", "backup jobs installed recently whose first scheduled run has not come yet (run them once by hand to prove them)", "; ".join(notdue[:6]))
     if not units:
         F.add("Y07", "info", "info", "no backup timer found by name (backups from cron or pulled by another host are not judged here, see D01)", "")
     if units and not bad and not stale:
-        F.add("Y07", "pass", "info", "backup jobs ran and succeeded in the last 48 hours (a restore is still never proven here)", " ".join(units[:6]))
+        F.add("Y07", "pass", "info", "backup jobs ran and succeeded on schedule (a restore is still never proven here)", " ".join(u for _, u in units[:6]))
 
 
 def packages(F):
