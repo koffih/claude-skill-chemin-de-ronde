@@ -72,6 +72,14 @@ tower_access() {
       if [ "${mat:-6}" -gt 4 ] || [ "$x11" = yes ] || [ "$af" = yes ]; then
         f A07 warn low $T "SSH options looser than needed" "maxauthtries=$mat x11forwarding=$x11 allowagentforwarding=$af"
       else f A07 pass info $T "SSH options tight" "maxauthtries=$mat x11forwarding=$x11"; fi
+      # A09: algorithms the server offers (the logic of ssh-audit, reduced to what is really broken)
+      local algs broken weak
+      algs=$(awk '$1~/^(kexalgorithms|ciphers|macs|hostkeyalgorithms)$/{print $2}' <<<"$t" | tr ',' '\n')
+      broken=$(grep -xE '(none|.*arcfour.*|3des-.*|des-.*|blowfish-.*|cast128-.*|idea-.*|hmac-md5.*|diffie-hellman-group1-sha1|ssh-dss|ssh-dss-cert.*|rsa1024-sha1)' <<<"$algs" | paste -sd' ' -)
+      weak=$(grep -xE '(diffie-hellman-group14-sha1|diffie-hellman-group-exchange-sha1|ssh-rsa|ssh-rsa-cert-v01@openssh.com|hmac-sha1|hmac-sha1-etm@openssh.com|hmac-sha1-96.*|umac-64.*|aes(128|192|256)-cbc|rijndael-cbc@lysator.liu.se)' <<<"$algs" | paste -sd' ' -)
+      if [ -n "$broken" ]; then f A09 fail medium $T "SSH offers broken algorithms" "$broken"
+      elif [ -n "$weak" ]; then f A09 warn low $T "SSH offers SHA-1 or CBC algorithms (deprecated)" "$weak"
+      else f A09 pass info $T "SSH algorithms current" ""; fi
     else f A01 skip info $T "SSH configuration" "sshd -T returned nothing"; fi
   elif ! have sshd; then f A01 info info $T "no OpenSSH server installed" "sshd not found"
   else f A01 skip info $T "SSH configuration" "needs root"; fi
@@ -95,14 +103,19 @@ tower_access() {
   else f A05 pass info $T "docker group empty or absent" ""; fi
 
   if needroot A06 $T "SSH keys inventory"; then
-    local inv="" n c fc=""
+    local inv="" n c fc="" wk=""
     for k in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys; do
       [ -f "$k" ] || continue
       n=$(grep -cvE '^\s*(#|$)' "$k"); c=$(grep -cE '^\s*(command|.*,command)=' "$k")
       inv="$inv $(basename "$(dirname "$(dirname "$k")")")=$n"
       [ "$c" -gt 0 ] && fc="$fc $(basename "$(dirname "$(dirname "$k")")")=$c"
       [ "$(stat -c %a "$k")" -gt 644 ] 2>/dev/null && f A08 fail high $T "authorized_keys writable by others" "$k mode $(stat -c %a "$k")"
+      if have ssh-keygen; then  # A10: keys too weak to trust (DSA, RSA under 2048 bits)
+        wk="$wk $(ssh-keygen -lf "$k" 2>/dev/null | awk -v a="$(basename "$(dirname "$(dirname "$k")")")" '($NF=="(DSA)") || ($NF=="(RSA)" && $1<2048) {print a":"$NF$1}' | paste -sd' ' -)"
+      fi
     done
+    wk=$(echo $wk)
+    if [ -n "$wk" ]; then f A10 fail medium $T "authorized SSH keys too weak (DSA or RSA under 2048 bits)" "$wk"; fi
     f A06 info info $T "authorized SSH keys per account (compare with who should have access)" "${inv:- none}${fc:+ ; forced commands:$fc}"
   fi
 }
@@ -460,6 +473,13 @@ kernel.yama.ptrace_scope >=1
 fs.protected_symlinks 1
 fs.protected_hardlinks 1
 fs.suid_dumpable 0
+kernel.randomize_va_space 2
+kernel.perf_event_paranoid >=2
+dev.tty.ldisc_autoload 0
+net.ipv6.conf.all.accept_redirects 0
+net.ipv4.conf.default.accept_source_route 0
+fs.protected_fifos >=1
+fs.protected_regular >=1
 EOF
   if [ -n "$bad" ]; then f N01 warn low $T "kernel network and memory protections below the usual baseline" "$bad"
   else f N01 pass info $T "kernel protections at baseline" ""; fi

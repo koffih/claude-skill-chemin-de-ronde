@@ -9,10 +9,24 @@ looks everywhere, touches nothing, and reports what is cracked.
 
 - **Never changes the server.** No setting, restart or system package; a test
   bench proves that no file, mode or owner changes during a round.
-- **Nine towers, about 40 native checks** chosen from real audits of small fleets:
-  SSH and accounts, exposed databases and consoles, Docker ports that bypass
-  UFW, secrets in clear (files, units, crontabs, histories), root jobs that
-  another account can modify, `curl | bash` as root, patches, kernel, backups.
+- **Fifteen towers, about 170 native checks** chosen from real audits of small fleets
+  and a 2026 research pass over the open-source landscape: SSH and accounts,
+  firewall and exposed ports, Docker bypassing UFW, secrets in clear, root jobs
+  another account can modify, patches, kernel, backups that really ran, and since
+  the 360 version:
+  - **the database from inside**: Supabase security lints (splinter, vendored),
+    tables open to the public anon key, secrets written in SQL functions, views,
+    defaults or cron jobs, roles and pg_hba, weak passwords checked offline,
+    Supabase demo secrets, open signup;
+  - **the sites from the internet**: TLS, headers, leaked `.env`/`.git`/dumps,
+    CORS, server secrets in the JavaScript sent to browsers, Supabase tables that
+    really answer the anon key, Studio exposed, SPF/DMARC/CAA;
+  - **the code**: vulnerable Next.js and React Server Components, secrets behind a
+    `NEXT_PUBLIC_` prefix, `.env` in git, webhooks without signature, TLS checks
+    switched off, dev servers in production;
+  - **third-party APIs, containers, hardware and intrusion signs**: miners,
+    programs in `/tmp`, tampered packages, PAM modules nobody installed,
+    Tailscale Funnel, credential stores, mail relay, IPv6 outside UFW.
 - **Calls the specialists** when present: Lynis (hardening), Trivy
   (vulnerabilities in packages and images), Gitleaks (secrets, always redacted).
   Pinned versions, SHA-256 written in the script, installed only in the skill's
@@ -42,7 +56,9 @@ cd ~/.claude/skills/chemin-de-ronde/scripts
 sudo bash outils.sh install all          # optional: Lynis, Trivy, Gitleaks (pinned)
 sudo bash chemin-de-ronde.sh             # full round, report in /var/lib/chemin-de-ronde/rounds/<time>/
 sudo bash chemin-de-ronde.sh --images    # also scan the images of running containers
-sudo bash ronde.sh --out /tmp/r          # native checks only, findings.tsv
+sudo bash ronde.sh --out /tmp/r          # first nine towers only, findings.tsv
+sudo python3 -I base.py --out /tmp/r     # database tower only
+python3 -I exterieur.py --out /tmp/e --domains "site.com" --scan-ip 203.0.113.9   # from another machine
 ```
 
 Without root the round still runs and marks what it could not see.
@@ -50,8 +66,9 @@ Without root the round still runs and marks what it could not see.
 ## What it does not do
 
 Apply fixes (see `references/fixes.md` for each one, with the precautions for
-SSH and firewall changes), scan from outside (run `nmap` from another machine),
-test web applications (ZAP and Nuclei only on your own sites), or replace a
+SSH and firewall changes), attack (no logins, writes, signups or fuzzing: ZAP,
+Nuclei and sqlmap belong on a staging copy with written permission), see the
+provider, registrar or Tailscale accounts, or replace a
 compliance assessment (`references/sensitive-data.md` lists what a server
 holding identity documents also needs).
 
@@ -60,10 +77,13 @@ holding identity documents also needs).
 ```bash
 bash tests/banc.sh all          # throwaway Ubuntu 24.04 containers: detection, read-only proof, hardened host
 python3 -I tests/test_rapport.py
+sudo bash tests/base-test.sh    # throwaway PostgreSQL loaded with known holes: the database tower must report each one
 ```
 
 ## Licence
 
 MIT. The tools it calls keep their own licences (Lynis GPL-3.0, Trivy
 Apache-2.0, Gitleaks MIT); they are downloaded from their own releases, not
-redistributed here.
+redistributed here. `scripts/sql/splinter.sql` is Supabase's splinter, vendored
+under the PostgreSQL licence (`scripts/sql/splinter.LICENSE`, commit in
+`splinter.VERSION`).

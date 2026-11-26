@@ -87,12 +87,19 @@ lecture_seule() {
     if cmp -s /tmp/before /tmp/after; then echo SAME; else echo DIFF; diff /tmp/before /tmp/after | head -20; fi
     echo "lines=$(wc -l </tmp/before)"
     chmod 600 /opt/app/.env; snap > /tmp/control; cmp -s /tmp/after /tmp/control && echo CONTROL_BLIND || echo CONTROL_SEES
-    test -s /tmp/round/rapport.md && echo REPORT')
+    test -s /tmp/round/rapport.md && echo REPORT
+    echo "towers=$(cut -f4 /tmp/round/findings.tsv | sort -u | paste -sd, -)"
+    echo "crashed=$(awk -F"\t" "\$1 ~ /^X-(database|host|code|system|outside)\$/" /tmp/round/findings.tsv | cut -f1 | paste -sd, -)"')
   grep -q '^exit=0' <<<"$out" && ok "full round exit 0" || ko "full round failed: $out"
   grep -q '^REPORT' <<<"$out" && ok "report written in the round folder" || ko "no report"
   local n; n=$(sed -n 's/^lines=//p' <<<"$out")
   [ "${n:-0}" -gt 300 ] && ok "snapshot covers $n entries" || ko "snapshot too small ($n): proof would be vacuous"
   grep -q '^CONTROL_SEES' <<<"$out" && ok "positive control: a deliberate chmod is detected by the snapshot" || ko "the snapshot does not detect a deliberate change"
+  local tw; tw=$(sed -n 's/^towers=//p' <<<"$out")
+  for t in database hardware intrusion system outside; do
+    [[ ",$tw," == *",$t,"* ]] && ok "tower $t ran inside the bench" || ko "tower $t produced nothing (towers: $tw)"
+  done
+  [ -z "$(sed -n 's/^crashed=//p' <<<"$out")" ] && ok "no tower stopped with an error" || ko "towers crashed: $(sed -n 's/^crashed=//p' <<<"$out")"
   if grep -q '^SAME' <<<"$out"; then ok "no file, mode, owner or timestamp changed"; else ko "the round changed files: $(sed -n '/^DIFF/,$p' <<<"$out")"; fi
 }
 

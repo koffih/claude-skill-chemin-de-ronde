@@ -1,2 +1,4 @@
 # per-machine acceptance contract and receipts
 .proof/
+__pycache__/
+*.pyc
