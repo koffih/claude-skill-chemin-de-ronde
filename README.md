@@ -26,7 +26,13 @@ looks everywhere, touches nothing, and reports what is cracked.
     switched off, dev servers in production;
   - **third-party APIs, containers, hardware and intrusion signs**: miners,
     programs in `/tmp`, tampered packages, PAM modules nobody installed,
-    Tailscale Funnel, credential stores, mail relay, IPv6 outside UFW.
+    Tailscale Funnel, credential stores, mail relay, IPv6 outside UFW;
+  - **the web shield** in front of the sites nginx publishes: applications with
+    no request rate limit, CrowdSec running without a bouncer or blind to the
+    nginx logs, no application firewall (ModSecurity, Coraza, CrowdSec AppSec,
+    or Cloudflare in front), and signs of a distributed scraper in the access
+    logs (addresses that fetch one page and never load an asset) with no
+    [Barbacane](https://github.com/koffih/claude-skill-barbacane) to close it.
 - **Calls the specialists** when present: Lynis (hardening), Trivy
   (vulnerabilities in packages and images), Gitleaks (secrets, always redacted).
   Pinned versions, SHA-256 written in the script, installed only in the skill's
@@ -77,6 +83,7 @@ holding identity documents also needs).
 ```bash
 bash tests/banc.sh all          # throwaway Ubuntu 24.04 containers: detection, read-only proof, hardened host
 python3 -I tests/test_rapport.py
+python3 -I tests/test_bouclier_web.py   # web shield: planted nginx configurations and access logs
 sudo bash tests/base-test.sh    # throwaway PostgreSQL loaded with known holes: the database tower must report each one
 ```
 

@@ -29,7 +29,7 @@ Two corollaries:
 | `exterieur.py` | outside tower: the server's own domains through the internet (TLS, headers, leaked files, CORS, browser bundles, Supabase with the anon key, DNS and mail); `--scan-ip` for a port scan from another machine |
 | `applis.py` | code and integrations towers: the applications behind the running processes |
 | `hote.py` | hardware, intrusion and containers towers |
-| `systeme.py` | system tower: Tailscale Funnel/SSH, credential stores, backup results, package integrity, PAM, persistence, sudo env, capabilities, nginx static review, IPv6 vs UFW, mail relay |
+| `systeme.py` | system tower: Tailscale Funnel/SSH, credential stores, backup results, package integrity, PAM, persistence, sudo env, capabilities, nginx static review, web shield (rate limits, CrowdSec bouncer and nginx logs, application firewall, distributed scraper without Barbacane), IPv6 vs UFW, mail relay |
 | `outils.sh` | `detect`, `install` (pinned versions, SHA-256 checked, into the state folder), `run` |
 | `rapport.py` | score, sorted findings with fixes, delta with the last round, history |
 

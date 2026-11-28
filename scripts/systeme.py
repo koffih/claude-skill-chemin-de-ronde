@@ -10,8 +10,9 @@ AWS), whether backups actually succeeded recently, tampered system packages
 and PAM modules nobody installed, persistence planted in the last 7 days,
 container isolation switched off, sudo rules that keep dangerous variables,
 file capabilities that give root, PAM pam_exec and pam_permit, APT sources trusted
-without signature, nginx alias traversal, autoindex and variable proxy_pass,
-dormant accounts that still hold SSH keys, failed services, /dev/shm and /tmp
+without signature, nginx alias traversal, autoindex and variable proxy_pass, the web shield
+(rate limits, CrowdSec blind on the web side, no application firewall, signs
+of a distributed scraper without Barbacane), dormant accounts that still hold SSH keys, failed services, /dev/shm and /tmp
 mount options, a mail server relaying for the internet, IPv6 left outside the
 firewall.
 
@@ -421,6 +422,188 @@ def nginx(F):
         F.add("Y20", "warn", "medium", "nginx autoindex on (folder contents listed to visitors)", " ".join(auto[:6]))
 
 
+# --- Web shield: what stands between the internet and the applications nginx serves ---
+
+CF_NETS = ("173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+           "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+           "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22")
+APP_PASS = re.compile(r"\b(?:proxy_pass|fastcgi_pass|uwsgi_pass|grpc_pass|scgi_pass)\s+([^;]+);")
+
+
+def nginx_texts():
+    """Enabled nginx files with comments removed, as {basename: text}."""
+    files = set(glob.glob("/etc/nginx/nginx.conf") + glob.glob("/etc/nginx/sites-enabled/*") + glob.glob("/etc/nginx/conf.d/*.conf"))
+    out = {}
+    for f in sorted(files):
+        try:
+            out[os.path.basename(f)] = re.sub(r"#[^\n]*", "", open(f, errors="replace").read())
+        except OSError:
+            continue
+    return out
+
+
+def server_blocks(txt):
+    """Yield the body of every `server { ... }` block (braces counted, nested locations kept)."""
+    for m in re.finditer(r"(?<![\w-])server\s*\{", txt):
+        depth, i = 1, m.end()
+        while i < len(txt) and depth:
+            depth += {"{": 1, "}": -1}.get(txt[i], 0)
+            i += 1
+        yield txt[m.end():i - 1]
+
+
+def outside_servers(txt):
+    """Text of a file with every server block removed (the http level, includes aside)."""
+    for body in list(server_blocks(txt)):
+        txt = txt.replace(body, "")
+    return txt
+
+
+def public_apps(texts):
+    """Server blocks that hand requests to an application: [(file, names, body)].
+    A block that only returns or redirects, or listens on loopback only, is left out."""
+    apps = []
+    for n, txt in texts.items():
+        for body in server_blocks(txt):
+            passes = [p.strip() for p in APP_PASS.findall(body)]
+            if not passes:
+                continue
+            listens = re.findall(r"\blisten\s+([^;]+);", body)
+            if listens and all(re.match(r"(127\.\d+\.\d+\.\d+|\[::1\]|localhost|unix:)", l.strip()) for l in listens):
+                continue
+            names = re.search(r"\bserver_name\s+([^;]+);", body)
+            apps.append((n, names.group(1).split()[0] if names else "(no server_name)", body))
+    return apps
+
+
+def behind_cloudflare(texts):
+    blob = "\n".join(texts.values())
+    return bool(re.search(r"real_ip_header\s+CF-Connecting-IP", blob, re.I)) or sum(net in blob for net in CF_NETS) >= 5
+
+
+def rate_limits(F, texts, apps):
+    """Y26: an application published by nginx with no limit_req at all."""
+    http_level = any(re.search(r"\blimit_req\s+zone=", outside_servers(t)) for t in texts.values())
+    bare = [f"{n}: {name}" for n, name, body in apps if not http_level and not re.search(r"\blimit_req\s+zone=", body)]
+    if bare:
+        F.add("Y26", "fail", "high", "public site handed to an application with no request rate limit (password guessing and form flooding go unthrottled)", "; ".join(bare[:6]))
+    elif apps:
+        F.add("Y26", "pass", "info", "request rate limits on the applications nginx publishes", f"{len(apps)} server block(s)")
+
+
+def crowdsec_web(F, texts):
+    """Y27: CrowdSec runs but either blocks nothing or does not read the web logs."""
+    if not have("cscli") or run(["systemctl", "is-active", "crowdsec"], timeout=10)[1].strip() != "active":
+        return
+    gaps = []
+    rc, out, _ = run(["cscli", "bouncers", "list", "-o", "json"], timeout=30)
+    try:
+        bouncers = json.loads(out) if rc == 0 else None
+    except ValueError:
+        bouncers = None
+    if bouncers is not None and not bouncers:
+        gaps.append("no bouncer registered: decisions are made but nothing blocks them")
+    if texts and run(["systemctl", "is-active", "nginx"], timeout=10)[1].strip() == "active":
+        acq = ""
+        for f in glob.glob("/etc/crowdsec/acquis.yaml") + glob.glob("/etc/crowdsec/acquis.d/*.y*ml"):
+            try:
+                acq += open(f, errors="replace").read()
+            except OSError:
+                pass
+        if not re.search(r"nginx", acq, re.I):
+            gaps.append("nginx logs not in the acquisition (acquis.yaml / acquis.d)")
+        if not glob.glob("/etc/crowdsec/collections/nginx.yaml"):
+            gaps.append("collection crowdsecurity/nginx not installed")
+    if gaps:
+        F.add("Y27", "warn", "medium", "CrowdSec runs but is blind or toothless on the web side", "; ".join(gaps))
+    elif bouncers is None:
+        F.add("Y27", "skip", "info", "CrowdSec bouncers could not be listed", f"cscli bouncers list exit {rc}")
+    else:
+        F.add("Y27", "pass", "info", "CrowdSec reads the nginx logs and a bouncer enforces its decisions", "")
+
+
+def waf(F, texts, apps):
+    """Y28: no application firewall in front of a dynamic site."""
+    if not apps:
+        return
+    blob = "\n".join(texts.values())
+    found = []
+    if re.search(r"\bmodsecurity\s+on\b", blob):
+        found.append("ModSecurity")
+    if re.search(r"\bcoraza", blob, re.I) or glob.glob("/etc/coraza*"):
+        found.append("Coraza")
+    appsec = ""
+    for f in glob.glob("/etc/crowdsec/acquis.d/*.y*ml") + glob.glob("/etc/crowdsec/acquis.yaml"):
+        try:
+            appsec += open(f, errors="replace").read()
+        except OSError:
+            pass
+    if re.search(r"\bappsec", appsec, re.I):
+        found.append("CrowdSec AppSec")
+    if found:
+        F.add("Y28", "pass", "info", "application firewall in front of the sites", ", ".join(found))
+    elif behind_cloudflare(texts):
+        F.add("Y28", "info", "info", "no local application firewall; the sites sit behind Cloudflare, check its WAF rules are on", f"{len(apps)} dynamic site(s)")
+    else:
+        F.add("Y28", "warn", "medium", "no application firewall (WAF) in front of dynamic sites: SQL injection and XSS attempts reach the code unfiltered",
+              "; ".join(f"{n}: {name}" for n, name, _ in apps[:6]))
+
+
+LOG_RE = re.compile(r'^(\S+) \S+ \S+ \[[^\]]+\] "(?:GET|HEAD) (\S+)[^"]*" (\d{3}) \S+ "[^"]*" "([^"]*)"')
+ASSET_RE = re.compile(r"\.(?:css|js|mjs|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|map)(?:\?|$)|^/_next/|^/static/|^/assets/", re.I)
+SELF_NAMED = re.compile(r"bot|crawl|spider|slurp|facebookexternalhit|preview|monitor|uptime|curl|wget|python|go-http", re.I)
+
+
+def scraper_signs(F, texts, max_lines=300000, logs="/var/log/nginx/*access*.log",
+                  shield_paths=("/etc/systemd/system/bouclier*.timer", "/usr/local/lib/bouclier/bouclier.py")):
+    """Y29: many addresses that fetch pages without ever loading an asset, and no Barbacane.
+    A browser loads the page's CSS and JavaScript from the same address; a scraper that rotates
+    addresses fetches one page per address and nothing else. Bots that name themselves are left out."""
+    if not texts:
+        return
+    shield = any(glob.glob(g) for g in shield_paths)
+    pages, assets = {}, set()
+    read = 0
+    for f in sorted(glob.glob(logs)):
+        try:
+            with open(f, errors="replace") as fh:
+                for line in fh:
+                    read += 1
+                    if read > max_lines:
+                        break
+                    m = LOG_RE.match(line)
+                    if not m or SELF_NAMED.search(m.group(4)):
+                        continue
+                    ip, path, status = m.group(1), m.group(2), m.group(3)
+                    if ASSET_RE.search(path):
+                        assets.add(ip)
+                    elif status.startswith("2"):
+                        pages[ip] = pages.get(ip, 0) + 1
+        except OSError:
+            continue
+    if not pages:
+        return
+    lone = [ip for ip, n in pages.items() if ip not in assets and n <= 2]
+    share = len(lone) / len(pages)
+    detail = f"{len(lone)} of {len(pages)} addresses fetched pages without loading any asset ({share:.0%}), from {read} log lines"
+    if len(lone) >= 300 and share >= 0.4:
+        if shield:
+            F.add("Y29", "pass", "info", "signs of a distributed scraper, Barbacane is installed (check it is in active mode)", detail)
+        else:
+            F.add("Y29", "warn", "medium", "signs of a distributed scraper in the access logs (addresses that fetch one page and no asset) and no Barbacane", detail)
+    else:
+        F.add("Y29", "pass", "info", "no sign of a distributed scraper in the access logs", detail)
+
+
+def web_shield(F):
+    texts = nginx_texts()
+    apps = public_apps(texts)
+    rate_limits(F, texts, apps)
+    crowdsec_web(F, texts)
+    waf(F, texts, apps)
+    scraper_signs(F, texts)
+
+
 def dormant(F):
     rc, out, _ = run(["lastlog", "-b", "90"], timeout=20)
     old = set()
@@ -499,7 +682,7 @@ def main():
         F.add("Y00", "skip", "info", "system tower", "needs root")
     else:
         for fn in (tailscale, node_inspect, cred_stores, backups, packages, persistence, container_isolation, sudo, capabilities, pam, apt,
-                   nginx, dormant, services, mounts, mail, ipv6):
+                   nginx, web_shield, dormant, services, mounts, mail, ipv6):
             try:
                 fn(F)
             except Exception as e:  # one broken check must not hide the others
